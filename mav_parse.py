@@ -2,6 +2,7 @@
 
 CRC перевіряється pymavlink до того, як значення полів стають доступними.
 """
+
 import argparse
 import csv
 import logging
@@ -20,6 +21,13 @@ SIGNATURE_SIZE = 13
 FLAG_SIGNED = 0x01
 SCALED_PRESSURE_ID = 29
 CSV_COLUMNS = ["rx_ms", "frame_hex"]
+
+# Значення за замовчуванням для CLI
+DEFAULT_THRESHOLD_C = 2.0
+DEFAULT_STEP_MS = 500
+DEFAULT_END_MS = 80000
+DEFAULT_SYSIDS = (11, 22)
+MISSING_TEXT = "—"
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +94,9 @@ def parse_frame(frame: bytes) -> MAVLink_scaled_pressure_message:
         CrcCheckDisabledError: перевірку CRC вимкнено.
     """
     if mavlink2.MAVLINK_IGNORE_CRC:
-        raise CrcCheckDisabledError("MAV_IGNORE_CRC встановлено: перевірку CRC вимкнено")
+        raise CrcCheckDisabledError(
+            "MAV_IGNORE_CRC встановлено: перевірку CRC вимкнено"
+        )
     if len(frame) < HEADER_SIZE + CRC_SIZE or frame[0] != MAVLINK2_START_BYTE:
         raise FrameError("not_mavlink2")
     if frame[2] & ~FLAG_SIGNED:
@@ -95,7 +105,9 @@ def parse_frame(frame: bytes) -> MAVLink_scaled_pressure_message:
     if frame[2] & FLAG_SIGNED:
         expected_size += SIGNATURE_SIZE
     if len(frame) != expected_size:
-        raise FrameError("length_mismatch", f"got {len(frame)}, expected {expected_size}")
+        raise FrameError(
+            "length_mismatch", f"got {len(frame)}, expected {expected_size}"
+        )
     message_id = frame[7] | frame[8] << 8 | frame[9] << 16
     if message_id != SCALED_PRESSURE_ID:
         raise FrameError("other_msg", f"msgid={message_id}")
@@ -176,14 +188,18 @@ def read_measurements(path: str | Path) -> tuple[list[Measurement], ParseStats]:
                 measurements.append(measurement)
                 stats.accepted += 1
         except csv.Error as error:
-            raise CsvFormatError(f"помилка CSV на рядку {reader.line_num}: {error}") from error
+            raise CsvFormatError(
+                f"помилка CSV на рядку {reader.line_num}: {error}"
+            ) from error
     return measurements, stats
 
 
 def log_summary(stats: ParseStats) -> None:
     logger.info(
         "Рядків: %d, прийнято: %d, відхилено: %d",
-        stats.total_rows, stats.accepted, sum(stats.rejected_by_reason.values()),
+        stats.total_rows,
+        stats.accepted,
+        sum(stats.rejected_by_reason.values()),
     )
     for reason, count in sorted(stats.rejected_by_reason.items()):
         logger.info("  %s: %d", reason, count)
@@ -207,15 +223,71 @@ def deduplicate(measurements: list[Measurement]) -> dict[int, SourceData]:
             # Суперечить умові задачі (копії мають бути ідентичними); лишаємо першу.
             logger.warning(
                 "SYSID %d, time_boot_ms=%d: дублікат має іншу температуру (%d проти %d), залишено першу",
-                item.sysid, item.time_boot_ms, kept.temperature_cdeg, item.temperature_cdeg,
+                item.sysid,
+                item.time_boot_ms,
+                kept.temperature_cdeg,
+                item.temperature_cdeg,
             )
     for source in sources.values():
         source.unique = dict(sorted(source.unique.items()))
     return dict(sorted(sources.items()))
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI. Коди виходу: 0 - ок, 1 - помилка файлу/формату/CRC, 2 - немає валідних кадрів."""
+@dataclass(frozen=True)
+class TemperatureGrid:
+    """Температури двох джерел на спільній сітці часу."""
+
+    times_ms: list[int]
+    temperatures_c: dict[
+        int, list[float | None]
+    ]  # sysid -> значення; None = виміру немає
+    off_grid_count: int = 0  # вимірювань не на сітці (проігноровано)
+
+
+def build_grid(
+    sources: dict[int, SourceData], sysids: tuple[int, int], step_ms: int, end_ms: int
+) -> TemperatureGrid:
+    """Будує сітку 0..end_ms з кроком step_ms для заданих sysid.
+
+    Вимірювання не на сітці (не кратні кроку, від'ємні, > end_ms) не губляться
+    мовчки: WARNING і лічильник. Невідомі sysid ігноруються з одним WARNING на джерело.
+    """
+    times_ms = list(range(0, end_ms + 1, step_ms))
+    temperatures_c: dict[int, list[float | None]] = {}
+    off_grid_count = 0
+    for sysid in sysids:
+        values: list[float | None] = [None] * len(times_ms)
+        source_off_grid = 0
+        for time_boot_ms, item in sources.get(sysid, SourceData()).unique.items():
+            if time_boot_ms < 0 or time_boot_ms > end_ms or time_boot_ms % step_ms != 0:
+                source_off_grid += 1
+                logger.debug(
+                    "SYSID %d, time_boot_ms=%d: поза сіткою", sysid, time_boot_ms
+                )
+                continue
+            values[time_boot_ms // step_ms] = item.temperature_c
+        # Один WARNING на джерело, щоб при іншому кроці сітки не засмічувати вивід.
+        if source_off_grid:
+            logger.warning(
+                "SYSID %d: %d вимірювань поза сіткою, проігноровано",
+                sysid,
+                source_off_grid,
+            )
+        off_grid_count += source_off_grid
+        temperatures_c[sysid] = values
+    for sysid, source in sources.items():
+        if sysid not in sysids:
+            logger.warning(
+                "SYSID %d: невідоме джерело (очікуються %s), кадрів %d проігноровано",
+                sysid,
+                sysids,
+                len(source.unique) + source.duplicates,
+            )
+    return TemperatureGrid(times_ms, temperatures_c, off_grid_count)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Розбирає аргументи CLI; некоректні значення дають SystemExit."""
     arg_parser = argparse.ArgumentParser(description="Парсинг CSV з кадрами MAVLink 2")
     arg_parser.add_argument("csv_path", help="шлях до CSV (rx_ms,frame_hex)")
     arg_parser.add_argument(
@@ -225,7 +297,58 @@ def main(argv: list[str] | None = None) -> int:
         default="INFO",
         help="рівень логування (за замовчуванням INFO)",
     )
+    arg_parser.add_argument(
+        "--threshold",
+        type=float,
+        default=DEFAULT_THRESHOLD_C,
+        help="поріг DIFF, °C (за замовчуванням %(default)s)",
+    )
+    arg_parser.add_argument(
+        "--step-ms",
+        type=int,
+        default=DEFAULT_STEP_MS,
+        help="крок сітки, мс (за замовчуванням %(default)s)",
+    )
+    arg_parser.add_argument(
+        "--end-ms",
+        type=int,
+        default=DEFAULT_END_MS,
+        help="кінець сітки, мс (за замовчуванням %(default)s)",
+    )
+    arg_parser.add_argument(
+        "--sysids",
+        type=int,
+        nargs=2,
+        default=list(DEFAULT_SYSIDS),
+        metavar=("SYSID_A", "SYSID_B"),
+        help="два sysid джерел (за замовчуванням 11 22)",
+    )
     args = arg_parser.parse_args(argv)
+    if args.threshold < 0:
+        arg_parser.error("--threshold має бути >= 0")
+    if args.step_ms <= 0:
+        arg_parser.error("--step-ms має бути > 0")
+    if args.end_ms < 0 or args.end_ms % args.step_ms != 0:
+        arg_parser.error("--end-ms має бути >= 0 і кратним --step-ms")
+    if args.sysids[0] == args.sysids[1]:
+        arg_parser.error("--sysids мають відрізнятися")
+    return args
+
+
+def log_grid(grid: TemperatureGrid) -> None:
+    """Логує по рядку на кожну точку сітки."""
+    for index, time_ms in enumerate(grid.times_ms):
+        columns = []
+        for sysid, values in grid.temperatures_c.items():
+            value = values[index]
+            text = MISSING_TEXT if value is None else f"{value:.2f} °C"
+            columns.append(f"SYSID {sysid}: {text}")
+        logger.info("t=%.1f s  %s", time_ms / 1000, "  ".join(columns))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI. Коди виходу: 0 - ок, 1 - помилка файлу/формату/CRC, 2 - немає валідних кадрів."""
+    args = parse_args(argv)
     # Логування налаштовується лише тут: імпорт модуля не має побічних ефектів.
     logging.basicConfig(
         level=args.log_level,
@@ -244,17 +367,35 @@ def main(argv: list[str] | None = None) -> int:
     sources = deduplicate(measurements)
     for source in sources.values():
         for item in source.unique.values():
-            logger.info(
+            logger.debug(
                 "rx_ms=%d sysid=%d seq=%d time_boot_ms=%d temperature=%.2f °C (raw %d)",
-                item.rx_ms, item.sysid, item.seq, item.time_boot_ms,
-                item.temperature_c, item.temperature_cdeg,
+                item.rx_ms,
+                item.sysid,
+                item.seq,
+                item.time_boot_ms,
+                item.temperature_c,
+                item.temperature_cdeg,
             )
+    grid = build_grid(sources, tuple(args.sysids), args.step_ms, args.end_ms)
+    log_grid(grid)
     log_summary(stats)
     for sysid, source in sources.items():
         logger.info(
             "SYSID %d: унікальних вимірювань %d, дублікатів %d",
-            sysid, len(source.unique), source.duplicates,
+            sysid,
+            len(source.unique),
+            source.duplicates,
         )
+    # Поріг поки не використовується: потрібен на кроці GAP/DIFF.
+    logger.info(
+        "Поріг: %.2f °C, крок: %d мс, точок сітки: %d, поза сіткою: %d",
+        args.threshold,
+        args.step_ms,
+        len(grid.times_ms),
+        grid.off_grid_count,
+    )
+    for sysid, values in grid.temperatures_c.items():
+        logger.info("SYSID %d: пропущених точок сітки %d", sysid, values.count(None))
     if stats.accepted == 0:
         logger.error("жодного валідного кадру")
         return 2
