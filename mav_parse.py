@@ -8,9 +8,13 @@ import csv
 import logging
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+import matplotlib
+import matplotlib.pyplot as plt
 from pymavlink.dialects.v20 import common as mavlink2
 from pymavlink.dialects.v20.common import MAVLink_scaled_pressure_message
 
@@ -26,8 +30,9 @@ CSV_COLUMNS = ["rx_ms", "frame_hex"]
 DEFAULT_THRESHOLD_C = 2.0
 DEFAULT_STEP_MS = 500
 DEFAULT_END_MS = 80000
-DEFAULT_SYSIDS = (11, 22)
 MISSING_TEXT = "—"
+DEFAULT_EVENTS_PATH = "out/events.csv"
+DEFAULT_PLOT_PATH = "out/plot.png"
 
 logger = logging.getLogger(__name__)
 
@@ -235,8 +240,9 @@ def deduplicate(measurements: list[Measurement]) -> dict[int, SourceData]:
 
 @dataclass(frozen=True)
 class TemperatureGrid:
-    """Температури двох джерел на спільній сітці часу."""
+    """Температури всіх джерел на сітці часу"""
 
+    step_ms: int
     times_ms: list[int]
     temperatures_c: dict[
         int, list[float | None]
@@ -245,7 +251,7 @@ class TemperatureGrid:
 
 
 def build_grid(
-    sources: dict[int, SourceData], sysids: tuple[int, int], step_ms: int, end_ms: int
+    sources: dict[int, SourceData], sysids: Sequence[int], step_ms: int, end_ms: int
 ) -> TemperatureGrid:
     """Будує сітку 0..end_ms з кроком step_ms для заданих sysid.
 
@@ -283,7 +289,87 @@ def build_grid(
                 sysids,
                 len(source.unique) + source.duplicates,
             )
-    return TemperatureGrid(times_ms, temperatures_c, off_grid_count)
+    return TemperatureGrid(step_ms, times_ms, temperatures_c, off_grid_count)
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str  # GAP / DIFF
+    start_ms: int
+    end_ms: int  # не включно
+    sysid: int | None = None  # для GAP
+    max_diff_c: float | None = None  # для DIFF
+
+
+def group_consecutive(indexes: list[int]) -> list[list[int]]:
+    """[1, 2, 3, 7, 8] -> [[1, 2, 3], [7, 8]]"""
+    groups: list[list[int]] = []
+    for index in indexes:
+        if groups and index == groups[-1][-1] + 1:
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    return groups
+
+
+def find_events(grid: TemperatureGrid, threshold_c: float) -> list[Event]:
+    """Шукає GAP і DIFF на сітці."""
+    events: list[Event] = []
+    for sysid, values in grid.temperatures_c.items():
+        missing = [i for i, value in enumerate(values) if value is None]
+        for group in group_consecutive(missing):
+            events.append(Event(
+                "GAP", grid.times_ms[group[0]], grid.times_ms[group[-1]] + grid.step_ms, sysid=sysid,
+            ))
+
+    # розкид max-min, для двох джерел це просто |a - b|
+    # рахуємо в цілих сотих градуса, бо float псує рівно-поріг
+    threshold_cdeg = round(threshold_c * 100)
+    diffs_cdeg: dict[int, int] = {}
+    for index in range(len(grid.times_ms)):
+        present = [v[index] for v in grid.temperatures_c.values()]
+        present_values = [v for v in present if v is not None]
+        if len(present_values) < 2:
+            continue
+        spread_cdeg = round((max(present_values) - min(present_values)) * 100)
+        if spread_cdeg >= threshold_cdeg:
+            diffs_cdeg[index] = spread_cdeg
+    for group in group_consecutive(list(diffs_cdeg)):
+        events.append(Event(
+            "DIFF", grid.times_ms[group[0]], grid.times_ms[group[-1]] + grid.step_ms,
+            max_diff_c=max(diffs_cdeg[i] for i in group) / 100,
+        ))
+    return sorted(events, key=lambda e: (e.start_ms, e.kind, e.sysid or 0))
+
+
+def format_seconds(time_ms: int) -> str:
+    """12000 -> 12.0, 12250 -> 12.250 (секунди для журналу)"""
+    return f"{time_ms / 1000:.1f}" if time_ms % 100 == 0 else f"{time_ms / 1000:.3f}"
+
+
+def write_events_csv(events: list[Event], path: str | Path) -> None:
+    """Пише журнал подій у CSV"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.writer(csv_file, lineterminator="\n")
+        writer.writerow(["event", "start_s", "end_s", "sysid", "max_abs_diff_c"])
+        for event in events:
+            writer.writerow([
+                event.kind,
+                format_seconds(event.start_ms),
+                format_seconds(event.end_ms),
+                "" if event.sysid is None else event.sysid,
+                "" if event.max_diff_c is None else f"{event.max_diff_c:.2f}",
+            ])
+
+
+def log_event(event: Event) -> None:
+    period = f"{format_seconds(event.start_ms)}–{format_seconds(event.end_ms)} s"
+    if event.kind == "GAP":
+        logger.info("GAP  %s  SYSID %d", period, event.sysid)
+    else:
+        logger.info("DIFF %s  max %.2f °C", period, event.max_diff_c)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -318,11 +404,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     arg_parser.add_argument(
         "--sysids",
         type=int,
-        nargs=2,
-        default=list(DEFAULT_SYSIDS),
-        metavar=("SYSID_A", "SYSID_B"),
-        help="два sysid джерел (за замовчуванням 11 22)",
+        nargs="+",
+        help="sysid джерел, за замовчуванням усі з файлу",
     )
+    arg_parser.add_argument("--plot", default=DEFAULT_PLOT_PATH,
+                            help="куди зберегти графік (%(default)s)")
+    arg_parser.add_argument("--events", default=DEFAULT_EVENTS_PATH,
+                            help="куди зберегти журнал подій (%(default)s)")
     args = arg_parser.parse_args(argv)
     if args.threshold < 0:
         arg_parser.error("--threshold має бути >= 0")
@@ -330,8 +418,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         arg_parser.error("--step-ms має бути > 0")
     if args.end_ms < 0 or args.end_ms % args.step_ms != 0:
         arg_parser.error("--end-ms має бути >= 0 і кратним --step-ms")
-    if args.sysids[0] == args.sysids[1]:
-        arg_parser.error("--sysids мають відрізнятися")
+    if args.sysids is not None:
+        args.sysids = list(dict.fromkeys(args.sysids))
     return args
 
 
@@ -344,6 +432,43 @@ def log_grid(grid: TemperatureGrid) -> None:
             text = MISSING_TEXT if value is None else f"{value:.2f} °C"
             columns.append(f"SYSID {sysid}: {text}")
         logger.info("t=%.1f s  %s", time_ms / 1000, "  ".join(columns))
+
+
+def plot_grid(
+    grid: TemperatureGrid, events: list[Event], path: str | Path, title: str, threshold_c: float
+) -> None:
+    """Графік температур і смуги подій. None -> NaN, щоб лінія рвалась"""
+    matplotlib.use("Agg")  # без вікна, тільки файл
+
+    times_s = [t / 1000 for t in grid.times_ms]
+    figure, axes = plt.subplots(figsize=(12, 5))
+    colors: dict[int, Any] = {}
+    for sysid, values in grid.temperatures_c.items():
+        nan_values = [float("nan") if v is None else v for v in values]
+        (line,) = axes.plot(times_s, nan_values, marker=".", markersize=3, label=f"SYSID {sysid}")
+        colors[sysid] = line.get_color()
+
+    labeled: set[str] = set()
+    for event in events:
+        label: str = f"GAP SYSID {event.sysid}" if event.kind == "GAP" else f"DIFF ≥ {threshold_c:g} °C"
+        axes.axvspan(
+            event.start_ms / 1000, event.end_ms / 1000,
+            color=colors[event.sysid] if event.sysid is not None else "red",
+            alpha=0.2 if event.kind == "GAP" else 0.25,
+            hatch="//" if event.kind == "GAP" else None,
+            label=None if label in labeled else label,
+        )
+        labeled.add(label)
+
+    axes.set_title(title)
+    axes.set_xlabel("Час, с")
+    axes.set_ylabel("Температура, °C")
+    axes.grid(True)
+    axes.legend()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(path, dpi=120)
+    plt.close(figure)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -376,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
                 item.temperature_c,
                 item.temperature_cdeg,
             )
-    grid = build_grid(sources, tuple(args.sysids), args.step_ms, args.end_ms)
+    grid = build_grid(sources, args.sysids or sorted(sources), args.step_ms, args.end_ms)
     log_grid(grid)
     log_summary(stats)
     for sysid, source in sources.items():
@@ -386,7 +511,6 @@ def main(argv: list[str] | None = None) -> int:
             len(source.unique),
             source.duplicates,
         )
-    # Поріг поки не використовується: потрібен на кроці GAP/DIFF.
     logger.info(
         "Поріг: %.2f °C, крок: %d мс, точок сітки: %d, поза сіткою: %d",
         args.threshold,
@@ -399,6 +523,25 @@ def main(argv: list[str] | None = None) -> int:
     if stats.accepted == 0:
         logger.error("жодного валідного кадру")
         return 2
+
+    events = find_events(grid, args.threshold)
+    for event in events:
+        log_event(event)
+    logger.info("Подій: %d (GAP %d, DIFF %d)", len(events),
+                sum(e.kind == "GAP" for e in events), sum(e.kind == "DIFF" for e in events))
+    try:
+        write_events_csv(events, args.events)
+    except OSError as error:
+        logger.error("не вдалося записати %s: %s", args.events, error)
+        return 1
+    logger.info("Події записано: %s", args.events)
+    try:
+        title = f"{Path(args.csv_path).name}, поріг {args.threshold:g} °C"
+        plot_grid(grid, events, args.plot, title, args.threshold)
+    except OSError as error:
+        logger.error("не вдалося записати %s: %s", args.plot, error)
+        return 1
+    logger.info("Графік записано: %s", args.plot)
     return 0
 
 
